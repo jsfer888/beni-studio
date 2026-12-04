@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+*.log
+*.pid
+*.pem
+*.key
+/.beni-voice.local.json
+/beni-pairing*.json
+/diagnostics/
+/slam-recordings/
+/*.sdp
+/*.zip

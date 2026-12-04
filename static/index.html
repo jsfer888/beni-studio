@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Beni Studio · 远程探宠</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">♥</div>
+      <div>
+        <div class="brand-title">Beni Studio</div>
+        <div class="brand-sub">宠物陪伴</div>
+      </div>
+    </div>
+    <nav class="studio-nav" aria-label="中台导航">
+      <a href="#videoStage" aria-current="page">看看家里</a>
+      <a href="#driveSettings">模式与参数</a>
+    </nav>
+    <div class="top-right">
+      <button type="button" class="btn btn-secondary" id="settingsBtn">连接与设置</button>
+      <button class="btn btn-ghost" id="helpBtn">协议速览</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- 中列：视频与控制 -->
+    <section class="column column-center">
+      <section class="card video-card">
+        <div class="card-head">
+          <div>
+            <h1>看看家里</h1>
+          </div>
+          <div class="video-actions">
+            <span id="videoBadge" class="chip chip-off">预览关闭</span>
+            <button class="btn btn-secondary btn-sm" id="previewBtn" disabled>开启预览</button>
+            <button class="btn btn-ghost btn-sm" id="snapshotBtn" disabled>截图</button>
+            <button class="btn btn-secondary btn-sm" id="slamCaptureBtn" disabled>录制 SLAM</button>
+          </div>
+        </div>
+        <p id="slamCaptureStatus" aria-live="polite" hidden></p>
+        <div class="video-stage" id="videoStage">
+          <img id="videoFeed" alt="机器人视频流">
+          <div id="redBallBox" class="red-ball-box" hidden></div>
+          <div class="video-grid"></div>
+          <div class="crosshair"><span></span><span></span></div>
+          <div class="camera-status">
+            <span class="camera-badge" id="linkChip"><i class="status-dot" aria-hidden="true"></i><span id="cameraLink">未连接</span></span>
+            <span class="camera-badge" id="cameraBattery" hidden><i class="status-battery" aria-hidden="true"><i id="batteryFill"></i></i><span id="batteryText">—</span></span>
+            <span class="camera-badge" id="cameraBody" hidden><i class="status-body" aria-hidden="true">◉</i><span id="robotState">—</span></span>
+            <span class="camera-badge" id="dockBadge" hidden><i class="status-power" aria-hidden="true">ϟ</i><span id="dockStatus">—</span></span>
+            <span class="camera-badge camera-stop" id="pauseBadge" hidden><i aria-hidden="true">■</i>急停</span>
+          </div>
+          <div class="video-hud bottom-left">
+            <span id="hudSpeed">0.00 m/s</span> · <span id="hudMode">未连接</span>
+          </div>
+          <div id="videoPlaceholder" class="video-placeholder">
+            <div class="welcome-copy">
+              <p class="placeholder-title">今天也来<br>陪它一会儿。</p>
+              <p class="placeholder-desc" id="previewHint">连接 Beni，看看家里的小伙伴。</p>
+              <button type="button" class="btn btn-primary" id="openConnection">连接 Beni</button>
+              <button type="button" class="btn btn-primary" id="openPreview" hidden>开启实时图传</button>
+            </div>
+            <div class="welcome-photo" aria-hidden="true"></div>
+          </div>
+        </div>
+        <div class="vision-toolbar">
+          <button class="btn btn-secondary btn-sm" id="redBallBtn" disabled>开始红球追踪</button>
+          <span id="redBallStatus">等待真机图传</span>
+        </div>
+      </section>
+
+      <section class="card interaction-card" aria-labelledby="companionship">
+        <div class="interaction-pane">
+          <h2 id="companionship">陪它说说话</h2>
+          <p class="talk-description">用 Beni 的扬声器，让它听见你的声音。</p>
+          <div class="talk-controls">
+            <span class="microphone-mark" aria-hidden="true"><i></i></span>
+            <button class="btn btn-primary" id="petTalk" type="button" disabled>对宠物说话</button>
+          </div>
+          <p class="interaction-status" id="micStatus" role="status">连接 Beni 后可使用浏览器麦克风</p>
+        </div>
+        <div class="interaction-pane">
+          <form id="speakerForm">
+            <label class="field-label" for="speakerText">文字播报</label>
+            <div class="speaker-input">
+              <input id="speakerText" type="text" maxlength="80" placeholder="例如，乖乖等我回家" required>
+              <button class="btn btn-secondary" id="speakerSend" type="submit" disabled>播放</button>
+            </div>
+          </form>
+          <p class="interaction-status" id="speakerStatus" role="status"></p>
+        </div>
+        <div class="interaction-pane">
+          <h3>让 Beni 行动</h3>
+          <div class="btn-row">
+            <button class="btn btn-secondary" id="voiceCommand" type="button" disabled>语音指令</button>
+          </div>
+          <details class="gesture-details">
+            <summary>手势动作</summary>
+            <p class="note">张掌急停，拇指向上起身，拇指向下收纳。</p>
+            <div class="btn-row">
+              <button class="btn btn-secondary" id="gestureToggle">开启识别</button>
+              <label class="gesture-arm"><input type="checkbox" id="gestureArm" disabled> 控制 Beni</label>
+            </div>
+          <video id="gestureVideo" autoplay muted playsinline hidden aria-label="电脑摄像头手势预览"></video>
+          <p class="interaction-status" id="gestureStatus" role="status">识别可先试用，勾选后发送动作</p>
+          </details>
+        </div>
+      </section>
+
+      <section class="card control-card">
+        <div class="card-head">
+          <div>
+            <h2>驾驶与动作</h2>
+          </div>
+          <div class="control-status">
+            <span id="controlState" class="chip chip-off">等待连接</span>
+            <span class="kbd-hint">WASD 行驶 · 方向键云台 · 空格跳跃</span>
+          </div>
+        </div>
+
+        <div class="joystick-row">
+          <div class="joystick-block">
+            <div class="joystick-title">移动 / 转向</div>
+            <div class="joystick" id="drivePad">
+              <div class="joystick-cross"></div>
+              <div class="joystick-knob" id="driveKnob"></div>
+            </div>
+            <div class="joystick-readout"><span id="driveReadout">F 1000 · T 1000</span></div>
+          </div>
+
+          <div class="joystick-block">
+            <div class="joystick-title">云台 / 俯仰</div>
+            <div class="joystick" id="gimbalPad">
+              <div class="joystick-cross"></div>
+              <div class="joystick-knob" id="gimbalKnob"></div>
+            </div>
+            <div class="joystick-readout"><span id="gimbalReadout">YAW 1000 · P 31</span></div>
+          </div>
+
+          <div class="action-block">
+            <div class="joystick-title">快捷动作</div>
+            <div class="action-grid action-grid-main">
+              <button class="action-btn action-posture" type="button" data-action="stand" disabled><span class="action-icon" aria-hidden="true">↑</span>起身</button>
+              <button class="action-btn action-posture" type="button" data-action="sit" disabled><span class="action-icon" aria-hidden="true">↓</span>收纳</button>
+              <button class="action-btn action-stop toggle" type="button" data-action="pause" disabled><span class="action-icon" aria-hidden="true">■</span>急停</button>
+            </div>
+            <div class="action-grid action-grid-tricks">
+              <button class="action-btn" type="button" data-action="jump" disabled><span class="action-icon" aria-hidden="true">↥</span>跳跃</button>
+              <button class="action-btn" type="button" data-action="flip:1" disabled><span class="action-icon" aria-hidden="true">↷</span>前空翻</button>
+              <button class="action-btn" type="button" data-action="flip:2" disabled><span class="action-icon" aria-hidden="true">↶</span>后空翻</button>
+              <button class="action-btn" type="button" data-action="flip:3" disabled><span class="action-icon" aria-hidden="true">⤺</span>左空翻</button>
+              <button class="action-btn" type="button" data-action="flip:4" disabled><span class="action-icon" aria-hidden="true">⤻</span>右空翻</button>
+            </div>
+            <div class="action-grid action-grid-options">
+              <button class="action-btn toggle" type="button" data-action="third" disabled><span class="action-icon" aria-hidden="true">◎</span>第三人称</button>
+              <button class="action-btn toggle" type="button" data-action="pitchStick" disabled><span class="action-icon" aria-hidden="true">↕</span>俯仰杆量</button>
+              <button class="action-btn" type="button" data-action="speedUp" disabled><span class="action-icon" aria-hidden="true">+</span>升挡</button>
+              <button class="action-btn" type="button" data-action="speedDown" disabled><span class="action-icon" aria-hidden="true">−</span>降挡</button>
+            </div>
+            <div class="flag-row">
+              <span>挡位 <b id="speedGear">0</b></span>
+              <span>导航 <b id="navFlag">0</b></span>
+            </div>
+          </div>
+        </div>
+        <p class="note">网页与语音共用一条控制通道。当前输入结束后才能执行下一项动作，急停可打断当前输入。</p>
+      </section>
+    </section>
+
+    <div class="drive-settings" id="driveSettings">
+      <section class="card" id="missionSettings">
+        <div class="card-head">
+          <div>
+            <h2>模式切换</h2>
+          </div>
+        </div>
+        <div class="mode-grid">
+          <button class="mode-btn active" data-mode-id="1" data-sub="0"><b>手动</b><small>Camera / Manual</small></button>
+          <button class="mode-btn" data-mode-id="1" data-sub="1"><b>聚焦</b><small>Camera / Spotlight</small></button>
+          <button class="mode-btn" data-mode-id="1" data-sub="2"><b>跟随</b><small>Camera / Follow</small></button>
+          <button class="mode-btn" data-mode-id="3" data-sub="0"><b>宠物待机</b><small>Pet / Standby</small></button>
+          <button class="mode-btn" data-mode-id="3" data-sub="2"><b>回基站对接</b><small>Pet / Dock</small></button>
+        </div>
+        <div class="mini-form" id="manualOptions">
+          <label>底盘/云台
+            <select id="driveMode">
+              <option value="0">底盘转向 · 云台跟随</option>
+              <option value="1" selected>云台控向 · 底盘跟随</option>
+            </select>
+          </label>
+          <label>控制方向
+            <select id="orientation">
+              <option value="0">未指定</option>
+              <option value="1">竖屏（强制 drive_mode=0）</option>
+              <option value="2" selected>横屏</option>
+            </select>
+          </label>
+        </div>
+        <div class="mini-form hidden" id="followOptions">
+          <label>跟随方式<select id="followStyle"><option value="0">尾随</option><option value="1">平行跟随</option></select></label>
+          <label>距离 (m)<input id="followDistance" type="number" value="2" min="0.5" max="8" step="0.5"></label>
+        </div>
+        <div class="btn-row settings-actions">
+          <button class="btn btn-primary" id="applyMode">应用模式</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>运行参数</h2>
+          </div>
+          <span id="paramRet" class="phase">—</span>
+        </div>
+        <label class="field-label" for="paramSelect">参数</label>
+        <select id="paramSelect">
+          <option value="1">最大速度 (m/s) · 0~8</option>
+          <option value="2">最大转向角速度 (°/s) · 30~250</option>
+          <option value="3">动力响应 · 1/2/3</option>
+          <option value="16">车身/底盘协同权重 · 0~1</option>
+          <option value="17">滤波参数 · 0.01~1</option>
+          <option value="18">最小转弯设置 · 0/1</option>
+        </select>
+        <div class="param-control">
+          <input id="paramRange" type="range" min="0" max="8" step="0.1" value="4">
+          <input id="paramValue" type="number" step="0.1" value="4">
+        </div>
+        <p class="note">参数会被持久化。写入前查询原值，写入后再次查询确认。</p>
+        <div class="btn-row settings-actions">
+          <button class="btn btn-secondary" id="queryParam">查询</button>
+          <button class="btn btn-primary" id="updateParam">写入</button>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<dialog id="deviceSettings" class="help-dialog settings-dialog" aria-labelledby="settingsTitle">
+  <div class="dialog-head">
+    <h2 id="settingsTitle">连接与设置</h2>
+    <button type="button" class="btn btn-ghost btn-sm" id="closeSettings">关闭</button>
+  </div>
+  <div class="dialog-body settings-grid">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>连接配置</h2>
+          </div>
+          <span class="mini-dot" id="credentialDot"></span>
+        </div>
+
+        <label class="field-label" for="robotIp">机器人局域网 IP</label>
+        <div class="input-with-icon">
+          <span class="input-icon">⌁</span>
+          <input id="robotIp" type="text" placeholder="例如 192.168.1.24" autocomplete="off">
+        </div>
+
+        <label class="field-label" for="credentials">SDK 凭据 JSON <span class="hint">仅保存在内存</span></label>
+        <textarea id="credentials" rows="7" spellcheck="false" placeholder='{"sn":"...","pair_id":"...","private_key":"...","public_key":"...","device_public_key":"...","local_ip":"..."}'></textarea>
+        <label class="file-load">
+          <input type="file" id="credFile" accept=".json,application/json">
+          <span>从 JSON 文件载入凭据</span>
+        </label>
+
+        <div class="btn-row">
+          <button class="btn btn-secondary" id="inspectBtn">校验凭据</button>
+          <button class="btn btn-secondary" id="probeBtn">诊断端口</button>
+          <button class="btn btn-primary" id="connectBtn">建立连接</button>
+          <button class="btn btn-danger" id="disconnectBtn" disabled>断开</button>
+        </div>
+        <div id="credentialReport" class="report"></div>
+        <p class="note">凭据只展示一次，退出 App 无法找回。关闭 SDK 功能会撤销旧凭据并结束会话。</p>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>链路状态</h2>
+          </div>
+          <span id="phaseText" class="phase">空闲</span>
+        </div>
+        <div class="link-list">
+          <div class="link-item" data-link="tcp"><span class="link-dot"></span><span>TCP/TLS 1024 · 身份校验</span><b>待机</b></div>
+          <div class="link-item" data-link="webrtc"><span class="link-dot"></span><span>WebRTC / UDP 1024</span><b>待机</b></div>
+          <div class="link-item" data-link="datachannel"><span class="link-dot"></span><span>Zenoh DataChannel</span><b>待机</b></div>
+          <div class="link-item" data-link="video"><span class="link-dot"></span><span>H.265 媒体轨道</span><b>待机</b></div>
+        </div>
+        <div class="session-row">
+          <span>SESSION ID</span>
+          <code id="sessionId">—</code>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>实时状态</h2>
+          </div>
+          <button class="btn btn-ghost btn-sm" id="hmsBtn">查询 HMS</button>
+        </div>
+        <div class="telemetry-grid">
+          <div><span>速度</span><b id="telSpeed">0.00 m/s</b></div>
+          <div><span>里程</span><b id="telOdom">0.00 m</b></div>
+          <div><span>障碍距离</span><b id="telObstacle">—</b></div>
+          <div><span>俯仰角</span><b id="telPitch">0.0°</b></div>
+          <div><span>云台角</span><b id="telGimbal">0.0°</b></div>
+          <div><span>横滚角</span><b id="telRoll">0.0°</b></div>
+          <div><span>高度</span><b id="telHeight">0.0 cm</b></div>
+          <div><span>调度模式</span><b id="telMode">—</b></div>
+        </div>
+        <div id="hmsList" class="hms-list"><div class="hms-empty">无活跃故障</div></div>
+      </section>
+
+      <section class="card log-card">
+        <div class="card-head">
+          <div>
+            <h2>消息日志</h2>
+          </div>
+          <button class="btn btn-ghost btn-sm" id="clearLog">清空</button>
+        </div>
+        <div id="logList" class="log-list"></div>
+      </section>
+  </div>
+</dialog>
+
+<dialog id="helpDialog" class="help-dialog">
+  <div class="dialog-head">
+    <h2>SDK 协议速览</h2>
+    <button class="btn btn-ghost btn-sm" id="closeHelp">关闭</button>
+  </div>
+  <div class="dialog-body">
+    <h3>连接链路</h3>
+    <ol>
+      <li>TCP/TLS 1024：X25519 + HKDF-SHA256 派生 32B 外部 PSK，身份 <code>Beni-SDK-v1</code>，套件 <code>TLS_AES_128_GCM_SHA256</code>。</li>
+      <li>同一 TLS 连接内交换 SDP：<code>app/sdk/webrtc/offer</code> → <code>device/sdk/webrtc/answer</code>。</li>
+      <li>SDP 结束后 TCP 关闭；DataChannel（Zenoh + Protobuf）、H.265 视频、RTCP 共用 UDP 1024。</li>
+      <li>订阅 <code>beni/session</code> 取 16B 连接 ID，后续业务消息 attachment 必须携带它。</li>
+    </ol>
+    <h3>控制要点</h3>
+    <ul>
+      <li>摇杆：<code>app/cmd/rc/joystick</code>，64 位位域，0~2000 中值 1000；必须省略 header；建议 50 Hz。</li>
+      <li>模式：<code>app/cmd/mission/request</code>，Camera 主模式 1，子模式 0 手动 / 1 聚焦 / 2 跟随。</li>
+      <li>预览：<code>app/cmd/vt/sdk_preview_req</code>，默认关闭，需显式开启；视频走 H.265 媒体轨道。</li>
+      <li>安全：连接成功不代表命令可执行，需确认 Active、未急停、已起身、无低电量/故障限制。</li>
+    </ul>
+    <h3>关于真机接入</h3>
+    <p>本中台已按协议手册实现 TCP/TLS 外部 PSK、Zenoh 信令、WebRTC DataChannel、业务消息和 H.265 解码，不需要额外 SDK 示例。凭据只在浏览器和本机内存中使用，不会写入磁盘。视频由本地 PyAV 解码为 JPEG 后推给网页。</p>
+  </div>
+</dialog>
+
+<div id="toast" class="toast"></div>
+<script src="/app.js"></script>
+<script type="module" src="/interaction.js"></script>
+</body>
+</html>
