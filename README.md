@@ -36,8 +36,6 @@ py -3.13 -m venv .venv
 
 「回基站对接」发送 Beni SDK 的回基站模式请求。能否自动驶入充电坞并充电需现场验证，自定义二维码定位仍处于方案阶段。
 
-投稿录像可以按 [演示步骤](DEMO.md) 拍摄。
-
 ## 参考
 
 - [Mondo Robotics Beni SDK 协议](https://github.com/Mondo-Robotics/Beni-SDK/blob/main/docs/protocol-reference.md)
