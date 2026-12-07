@@ -6,11 +6,11 @@ TLS 1.3 外部 PSK → Zenoh 信令 → WebRTC DataChannel → Zenoh 业务 → 
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import io
 import json
 import os
 from pathlib import Path
-import queue
 import ssl
 import struct
 import threading
@@ -40,6 +40,12 @@ RESPONSE_TOPICS = {
 
 
 class RealAdapter(BaseAdapter):
+    PREVIEW_PROFILES = {
+        "smooth": ((960, 720), 80, 2),
+        "clear": ((1440, 1080), 90, 1),
+        "full": (None, 94, 0),
+    }
+
     def __init__(self) -> None:
         super().__init__()
         self.loop = asyncio.new_event_loop()
@@ -72,8 +78,13 @@ class RealAdapter(BaseAdapter):
         self._subscribers: list[Any] = []
         self._pending: Dict[tuple, asyncio.Future] = {}
         self._hms_waiters: list[asyncio.Future] = []
-        self._video_queue: queue.Queue = queue.Queue(maxsize=3)
-        self.latest_image = None
+        self._video_ready = threading.Condition()
+        self._latest_preview = None
+        self.state["preview_quality"] = "clear"
+        self.stereo_frames = deque(maxlen=30)
+        self.latest_pose = None
+        self.stereo_sequence = 0
+        self.preview_lock = threading.Lock()
         self.slam_capture: Optional[SlamCapture] = None
         self.robot_status_at = 0.0
         self.scheduler_status_at = 0.0
@@ -115,18 +126,23 @@ class RealAdapter(BaseAdapter):
             pass
 
     def _push_video(self, content_type: str, data: bytes) -> None:
-        try:
-            if self._video_queue.full():
-                self._video_queue.get_nowait()
-            self._video_queue.put_nowait((content_type, data))
-        except queue.Full:
-            pass
+        with self._video_ready:
+            self._latest_preview = (content_type, data)
+            self._video_ready.notify_all()
 
     def frame_iter(self):
-        while True:
-            item = self._video_queue.get()
-            if item is None:
-                break
+        previous = None
+        while self.state.get("preview") and not self._closed:
+            with self._video_ready:
+                self._video_ready.wait_for(
+                    lambda: self._latest_preview is not previous or self._closed
+                    or not self.state.get("preview"), timeout=1)
+                item = self._latest_preview
+            if not self.state.get("preview") or self._closed:
+                return
+            if item is None or item is previous:
+                continue
+            previous = item
             yield item
 
     # ------------------------------------------------------------------
@@ -241,6 +257,13 @@ class RealAdapter(BaseAdapter):
         @self.pc.on("connectionstatechange")
         async def on_connection_state():
             self.log("info", f"WebRTC 状态：{peer.connectionState}", "WEBRTC")
+            if self.pc is peer and peer.connectionState in ("closed", "failed"):
+                self.state.update(connected=False, preview=False, stereo_preview=False, phase="idle")
+                for link in ("webrtc", "datachannel", "video"):
+                    self.state["link"][link] = False
+                for pending in list(self._pending.values()):
+                    if not pending.done():
+                        pending.set_exception(ConnectionError("Beni WebRTC 链路已断开"))
 
         @self.dc.on("open")
         def on_dc_open():
@@ -253,14 +276,22 @@ class RealAdapter(BaseAdapter):
                 self.business_bridge.push_remote(message)
 
         @self.pc.on("track")
-        async def on_track(track):
+        def on_track(track):
             self.log("ok", f"收到媒体轨道：{track.kind}", "WEBRTC")
             if track.kind == "video":
-                task = asyncio.create_task(self._consume_video(track))
+                if stereo_transceiver is not None and track is stereo_transceiver.receiver.track:
+                    self.state["stereo_available"] = True
+                    task = asyncio.create_task(self._consume_stereo(track))
+                else:
+                    task = asyncio.create_task(self._consume_video(track))
                 self.video_tasks.append(task)
 
         video_transceiver = self.pc.addTransceiver("video", direction="recvonly")
         video_transceiver.setCodecPreferences(h265.preferred_h265_codecs())
+        stereo_transceiver = None
+        if config.get("stereo") is True:
+            stereo_transceiver = self.pc.addTransceiver("video", direction="recvonly")
+            stereo_transceiver.setCodecPreferences(h265.preferred_h265_codecs())
 
         offer = await self.pc.createOffer()
         await self.pc.setLocalDescription(offer)
@@ -273,10 +304,10 @@ class RealAdapter(BaseAdapter):
         # 默认发送 aiortc 的完整 SDP，避免未经文档支持的文本改写。
         # 旧裁剪方式仅供单变量对比，使用 BENI_SDP_MODE=legacy 启用。
         sdp_mode = os.environ.get("BENI_SDP_MODE", "native")
-        if sdp_mode == "legacy":
+        if sdp_mode == "legacy" and stereo_transceiver is None:
             offer_sdp = h265.normalize_offer_sdp(offer_sdp, ip)
         # beni 只发送视频：不向其声明任何本地媒体发送源。
-        offer_sdp = h265.receive_only_offer(offer_sdp)
+        offer_sdp = h265.receive_only_offer(offer_sdp, 2 if stereo_transceiver else 1)
         self.log("info", "视频仅接收 recvonly；已移除 msid/ssrc 本地发送源信息", "SDK")
         self.capture_dir.joinpath("offer.sdp").write_bytes(offer_sdp.encode("utf-8"))
         # 保存实际发出的 offer，便于与机器人解析错误逐项核对。
@@ -535,42 +566,101 @@ class RealAdapter(BaseAdapter):
         elif key == "device/cmd/mission/request_ack":
             ack = protocol.decode_mission_ack(payload)
             self.log("info", f"模式回执 result={ack['result_code']} → {ack['current_mission_id']}/{ack['current_sub_mode']}", "SDK")
-        elif key == "device/cmd/vt/sdk_preview_rsp":
-            rsp = protocol.decode_preview_rsp(payload)
-            self.state["preview"] = bool(rsp["enabled"]) and rsp["ret_code"] == 0
-            self.state["link"]["video"] = self.state["preview"]
-            self.log("info", f"预览回执 ret={rsp['ret_code']} enabled={rsp['enabled']}", "SDK")
+        elif key == "device/data/robot/sdk_sensor_batch":
+            batch = protocol.decode_sensor_batch(payload)
+            self.latest_pose = (time.monotonic(), batch)
+            if self.slam_capture and self.slam_capture.stereo and not self.slam_capture.stopping.is_set():
+                self.slam_capture.push_sensor(batch)
 
-    async def set_slam_capture(self, enabled: bool, root: Path) -> dict:
+    async def set_slam_capture(self, enabled: bool, root: Path, *, stereo=False) -> dict:
         capture = self.slam_capture
         if enabled:
-            if not self.state.get("connected") or not self.state.get("preview"):
+            preview = "stereo_preview" if stereo else "preview"
+            if not self.state.get("connected") or not self.state.get(preview):
                 raise ValueError("请先连接真机并开启预览")
             if capture and capture.worker.is_alive():
                 raise ValueError("已有录制正在运行或保存")
-            capture = self.slam_capture = SlamCapture(root)
+            capture = self.slam_capture = SlamCapture(root, stereo=stereo)
         elif capture:
             capture.stop()
         return capture.status() if capture else {}
 
     async def _consume_video(self, track) -> None:
+        latest = asyncio.Queue(maxsize=1)
+        worker = asyncio.create_task(self._encode_preview(latest))
+        receiver = asyncio.create_task(self._receive_preview(track, latest))
+        try:
+            done, _ = await asyncio.wait((worker, receiver), return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        except asyncio.CancelledError:
+            pass
+        except MediaStreamError:
+            if not self._closed:
+                self.log("warn", "视频轨道已结束（MediaStreamError）", "VIDEO")
+        finally:
+            worker.cancel()
+            receiver.cancel()
+            await asyncio.gather(worker, receiver, return_exceptions=True)
+            if self.slam_capture and not self.slam_capture.stereo:
+                self.slam_capture.stop()
+            self.state["preview"] = False
+            self.state["link"]["video"] = False
+
+    async def _receive_preview(self, track, latest) -> None:
+        while not self._closed:
+            frame = await track.recv()
+            if latest.full():
+                latest.get_nowait()
+            latest.put_nowait((frame, time.monotonic()))
+            await asyncio.sleep(0)
+
+    @staticmethod
+    def _preview_jpegs(frame, recording, profile="clear"):
+        from PIL import Image
+
+        image = frame.to_image()
+        original = None
+        if recording:
+            with io.BytesIO() as buf:
+                image.save(buf, format="JPEG", quality=95, subsampling=0)
+                original = buf.getvalue()
+        size, quality, subsampling = RealAdapter.PREVIEW_PROFILES[profile]
+        if size:
+            image.thumbnail(size, Image.Resampling.LANCZOS)
+        width, height = image.size
+        with io.BytesIO() as buf:
+            image.save(buf, format="JPEG", quality=quality, subsampling=subsampling)
+            return buf.getvalue(), original, (width, height)
+
+    def set_preview_quality(self, profile: str) -> None:
+        if not isinstance(profile, str) or profile not in self.PREVIEW_PROFILES:
+            raise ValueError("无效的预览画质")
+        self.state["preview_quality"] = profile
+
+    async def _encode_preview(self, latest) -> None:
         last_error = None
         last_error_at = 0.0
         while not self._closed:
             try:
-                frame = await track.recv()
-                decoded_at = time.monotonic()
-                image = frame.to_image()
-                self.latest_image = (decoded_at, image)
-                buf = io.BytesIO()
-                image.save(buf, format="JPEG", quality=95, subsampling=0)
+                frame, decoded_at = await latest.get()
+                capture = self.slam_capture
+                recording = bool(self.state.get("preview") and capture and not capture.stereo
+                                 and not capture.stopping.is_set())
+                profile = self.state.get("preview_quality", "clear")
+                jpeg, original, (width, height) = await asyncio.to_thread(
+                    self._preview_jpegs, frame, recording, profile)
+                if not self.state.get("preview"):
+                    continue
                 self.state["video_width"] = frame.width
                 self.state["video_height"] = frame.height
-                self.state["jpeg_quality"] = 95
-                jpeg = buf.getvalue()
+                self.state["jpeg_quality"] = self.PREVIEW_PROFILES[profile][1]
+                self.state["preview_width"] = width
+                self.state["preview_height"] = height
+                self.state["preview_processing_ms"] = round((time.monotonic() - decoded_at) * 1000)
                 self._push_video("image/jpeg", jpeg)
-                if self.state.get("preview") and self.slam_capture and not self.slam_capture.stopping.is_set():
-                    self.slam_capture.push(jpeg, frame, decoded_at, {
+                if original is not None and capture is self.slam_capture:
+                    capture.push(original, frame, decoded_at, {
                         "robot_received_at": self.robot_status_at or None,
                         **{key: self.state.get(key) if self.robot_status_at else None for key in
                            ("velocity", "trip_odom", "pitch", "roll", "gimbal", "height")},
@@ -579,10 +669,6 @@ class RealAdapter(BaseAdapter):
                 if self.state["video_frames"] == 1:
                     self.log("ok", f"首帧视频解码成功：{frame.width}x{frame.height}", "VIDEO")
             except asyncio.CancelledError:
-                break
-            except MediaStreamError:
-                if not self._closed:
-                    self.log("warn", "视频轨道已结束（MediaStreamError）", "VIDEO")
                 break
             except ImportError as exc:
                 self.log("error", f"视频转码依赖加载失败：{type(exc).__name__}: {exc}。请检查当前 Python 的 Pillow 安装", "VIDEO")
@@ -594,11 +680,32 @@ class RealAdapter(BaseAdapter):
                     self.log("warn", f"视频解码或转码失败：{error}", "VIDEO")
                     last_error, last_error_at = error, now
                 await asyncio.sleep(0.2)
-        self.latest_image = None
-        if self.slam_capture:
-            self.slam_capture.stop()
-        self.state["preview"] = False
-        self.state["link"]["video"] = False
+
+    async def _consume_stereo(self, track) -> None:
+        try:
+            while not self._closed:
+                frame = await track.recv()
+                if not self.state.get("stereo_preview") or (frame.width, frame.height) != (640, 960):
+                    continue
+                decoded_at = time.monotonic()
+                image = frame.to_image().convert("L")
+                with io.BytesIO() as buf:
+                    image.save(buf, format="JPEG", quality=92)
+                    jpeg = buf.getvalue()
+                self.stereo_sequence += 1
+                self.stereo_frames.append((self.stereo_sequence, decoded_at, image, jpeg))
+                if self.slam_capture and self.slam_capture.stereo:
+                    self.slam_capture.push(jpeg, frame, decoded_at, {})
+        except (asyncio.CancelledError, MediaStreamError):
+            pass
+        except Exception as exc:
+            self.log("warn", f"双目解码失败：{exc}", "VIDEO")
+        finally:
+            self.stereo_frames.clear()
+            self.state["stereo_preview"] = False
+            self.state["stereo_available"] = False
+            if self.slam_capture and self.slam_capture.stereo:
+                self.slam_capture.stop()
 
     # ------------------------------------------------------------------
     # 业务请求
@@ -619,8 +726,8 @@ class RealAdapter(BaseAdapter):
         seq = protocol.decode_envelope(payload)[0]
         future = self.loop.create_future()
         self._pending[(rsp_topic, seq)] = future
-        self._publish_business(req_topic, payload)
         try:
+            self._publish_business(req_topic, payload)
             return await asyncio.wait_for(future, timeout=timeout)
         finally:
             self._pending.pop((rsp_topic, seq), None)
@@ -659,17 +766,38 @@ class RealAdapter(BaseAdapter):
             raise RuntimeError(f"模式切换失败：result={ack['result_code']} error=0x{ack['error_code']:04X}")
         self.manual_base_steering = (mission_id, sub_mode) == (1, 0) and mode_params[0] == 0
 
-    def set_preview(self, enabled: bool) -> None:
-        self.latest_image = None
-        wire = protocol.encode_preview_request(1, 1 if enabled else 0, self.session_id, self._next_seq())
-        rsp = self._run(self._request("app/cmd/vt/sdk_preview_req", RESPONSE_TOPICS["preview"], wire), timeout=4)
-        result = protocol.decode_preview_rsp(rsp)
-        if result["ret_code"] != 0:
-            raise RuntimeError(f"预览设置失败：ret={result['ret_code']}")
-        self.state["preview"] = bool(result["enabled"])
-        self.state["link"]["video"] = self.state["preview"]
-        if not self.state["preview"] and self.slam_capture:
-            self.slam_capture.stop()
+    def set_preview(self, enabled: bool, *, stereo=False) -> None:
+        with self.preview_lock:
+            available = self.state.get("stereo_available")
+            if stereo and not available:
+                raise ValueError("请勾选双目实验后重新连接，并确认 Beni 固件已开放双目")
+            main = self.state.get("preview", False) if stereo else enabled
+            secondary = enabled if stereo else self.state.get("stereo_preview", False)
+            mask = int(main) | (int(secondary) << 1)
+            wire = protocol.encode_preview_request(
+                1, int(bool(mask)), self.session_id, self._next_seq(),
+                stream_mask=mask if available else None,
+            )
+            rsp = self._run(self._request("app/cmd/vt/sdk_preview_req", RESPONSE_TOPICS["preview"], wire), timeout=6)
+            result = protocol.decode_preview_rsp(rsp)
+            if result["ret_code"]:
+                raise ValueError(f"预览设置失败（{result['ret_code']}）。请确认固件已开放所选视频流")
+            actual = protocol.decode_preview_stream_mask(rsp) if available else int(result["enabled"])
+            # Protobuf may omit the zero-valued mask when both streams are off.
+            if actual is None and result["enabled"]:
+                raise ValueError("设备没有返回双轨预览状态")
+            actual = actual or 0
+            self.state["preview"] = bool(actual & 1)
+            if not actual & 1:
+                with self._video_ready:
+                    self._latest_preview = None
+            self.state["stereo_preview"] = bool(actual & 2)
+            self.state["link"]["video"] = self.state["preview"]
+            if not actual & 2:
+                self.stereo_frames.clear()
+            capture = self.slam_capture
+            if capture and not actual & (2 if capture.stereo else 1):
+                capture.stop()
 
     def parameter(self, action: str, param_id: int, value: Optional[float] = None) -> Dict[str, Any]:
         seq = self._next_seq()
@@ -710,6 +838,7 @@ class RealAdapter(BaseAdapter):
 
     async def _disconnect_async(self) -> None:
         self._closed = True
+        self.latest_pose = None
         if self.slam_capture:
             self.slam_capture.stop()
         for task in self.video_tasks + ([self.dispatch_task] if self.dispatch_task else []) + ([self.diag_task] if self.diag_task else []):
@@ -734,6 +863,8 @@ class RealAdapter(BaseAdapter):
             self.pc = None
         await self._close_signaling()
         self.state["connected"] = False
+        self.state["stereo_available"] = self.state["stereo_preview"] = False
+        self.stereo_frames.clear()
         self.state["phase"] = "idle"
         self.state["preview"] = False
         self.state["session_id"] = ""
@@ -745,6 +876,6 @@ class RealAdapter(BaseAdapter):
                 pending.cancel()
         self._pending.clear()
         self._hms_waiters.clear()
-        if self._video_queue.full():
-            self._video_queue.get_nowait()
-        self._video_queue.put_nowait(None)
+        with self._video_ready:
+            self._latest_preview = None
+            self._video_ready.notify_all()

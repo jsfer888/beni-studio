@@ -213,15 +213,20 @@ def encode_mission_request(mission_id: int, sub_mode: int, mode_params: bytes, s
     return encode_envelope(data, seq_num)
 
 
-def encode_preview_request(operation: int, enabled: int, session_id: bytes, seq_num: int) -> bytes:
+def encode_preview_request(operation: int, enabled: int, session_id: bytes, seq_num: int,
+                           *, stream_mask: int | None = None) -> bytes:
     if len(session_id) != 16:
         raise ValueError("session_id 必须恰为 16 字节")
     data = (
-        field_varint(1, 1)
+        field_varint(1, 1 if stream_mask is None else 2)
         + field_varint(2, operation)
         + field_varint(3, enabled)
         + field_bytes(4, session_id)
     )
+    if stream_mask is not None:
+        if stream_mask not in (0, 1, 2, 3):
+            raise ValueError("无效的视频流掩码")
+        data += field_varint(5, stream_mask)
     return encode_envelope(data, seq_num)
 
 
@@ -563,6 +568,40 @@ def encode_hms_query(request_id: int, filter_kind: int = 0, module_id: int = 0) 
 def decode_preview_rsp(payload: bytes) -> Dict[str, Any]:
     fields = decode_envelope_data(payload)
     return {"ret_code": _last(fields, 1, 0), "enabled": bool(_last(fields, 2, 0))}
+
+
+def decode_preview_stream_mask(payload: bytes) -> int | None:
+    return _last(decode_envelope_data(payload), 3)
+
+
+def decode_sensor_batch(payload: bytes) -> dict:
+    fields = decode_envelope_data(payload)
+    if _last(fields, 1) != 1:
+        raise ValueError("未知传感器批次版本")
+
+    def vector(sample, tag, length):
+        raw = b"".join(value for wire, value in sample.get(tag, []) if wire in (2, 5))
+        if len(raw) != length * 4:
+            raise ValueError("传感器向量长度无效")
+        return struct.unpack(f"<{length}f", raw)
+
+    result = {"batch_seq": _last(fields, 2)}
+    for tag, name in ((3, "body_imu"), (4, "gimbal_imu"), (5, "joints")):
+        samples = []
+        for wire, raw in fields.get(tag, []):
+            if wire != 2:
+                raise ValueError("传感器样本格式无效")
+            sample = parse_fields_multi(raw)
+            row = {"sample_ts_ns": _last(sample, 1)}
+            if tag == 5:
+                row.update(position=vector(sample, 2, 7), velocity=vector(sample, 3, 7),
+                           online_mask=_last(sample, 4, 0))
+            else:
+                row.update(gyro=vector(sample, 2, 3), accel=vector(sample, 3, 3),
+                           euler=vector(sample, 4, 3), online=bool(_last(sample, 5, 0)))
+            samples.append(row)
+        result[name] = samples
+    return result
 
 
 def decode_mission_ack(payload: bytes) -> Dict[str, Any]:

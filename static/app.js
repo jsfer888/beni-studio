@@ -11,7 +11,6 @@ const ui = {
   videoStage: $('videoStage'), videoFeed: $('videoFeed'), videoPlaceholder: $('videoPlaceholder'),
   videoBadge: $('videoBadge'), previewBtn: $('previewBtn'), snapshotBtn: $('snapshotBtn'),
   slamCaptureBtn: $('slamCaptureBtn'), slamCaptureStatus: $('slamCaptureStatus'),
-  redBallBtn: $('redBallBtn'), redBallStatus: $('redBallStatus'), redBallBox: $('redBallBox'),
   hudSpeed: $('hudSpeed'), hudMode: $('hudMode'),
   drivePad: $('drivePad'), driveKnob: $('driveKnob'), driveReadout: $('driveReadout'),
   gimbalPad: $('gimbalPad'), gimbalKnob: $('gimbalKnob'), gimbalReadout: $('gimbalReadout'),
@@ -131,79 +130,6 @@ setupJoystick(ui.gimbalPad, ui.gimbalKnob, (nx, ny) => {
 function controlEnabled() {
   return Boolean(state.connected);
 }
-
-let trackingHere = false;
-let trackingPending = false;
-
-function drawRedBall() {
-  const tracking = state.red_ball;
-  ui.redBallStatus.textContent = tracking?.reason || '等待真机图传';
-  ui.redBallBtn.textContent = trackingHere ? '停止追踪' : '开始红球追踪';
-  ui.redBallBtn.disabled = trackingPending || (!trackingHere &&
-    (!controlEnabled() || !state.preview || state.mode !== 'official' || !tracking?.box));
-  const box = tracking?.box;
-  const { naturalWidth: width, naturalHeight: height } = ui.videoFeed;
-  ui.redBallBox.hidden = !box || !state.preview || !width || !height;
-  if (ui.redBallBox.hidden) return;
-  const w = ui.videoStage.clientWidth;
-  const h = ui.videoStage.clientHeight;
-  const scale = Math.max(w / width, h / height);
-  const [x, y, bw, bh] = box;
-  Object.assign(ui.redBallBox.style, {
-    left: `${(w - width * scale) / 2 + x * width * scale}px`,
-    top: `${(h - height * scale) / 2 + y * height * scale}px`,
-    width: `${bw * width * scale}px`, height: `${bh * height * scale}px`,
-  });
-}
-
-function stopRedBall() {
-  if (!trackingHere && !trackingPending) return;
-  trackingHere = false;
-  fetch('/api/red-ball', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true,
-    body: JSON.stringify({ action: 'stop', source: webControlSource }),
-  }).catch(() => {});
-  drawRedBall();
-}
-
-ui.redBallBtn.addEventListener('click', async () => {
-  if (trackingHere) { stopRedBall(); return; }
-  if (!controlEnabled() || document.hidden || trackingPending) return;
-  trackingPending = true;
-  drawRedBall();
-  try {
-    await post('/api/red-ball', {
-      action: 'start', source: webControlSource,
-    });
-    trackingHere = true;
-    if (!controlEnabled() || document.hidden) stopRedBall();
-  } catch (error) {
-    toast(error.message, true);
-  } finally {
-    trackingPending = false;
-    drawRedBall();
-  }
-});
-
-let renewPending = false;
-setInterval(async () => {
-  if (!trackingHere || renewPending) return;
-  if (!controlEnabled() || document.hidden) { stopRedBall(); return; }
-  renewPending = true;
-  try {
-    const result = await post('/api/red-ball', { action: 'renew', source: webControlSource });
-    if (!result.active) trackingHere = false;
-  } catch {
-    stopRedBall();
-  } finally {
-    renewPending = false;
-    drawRedBall();
-  }
-}, 250);
-document.addEventListener('visibilitychange', () => { if (document.hidden) stopRedBall(); });
-window.addEventListener('pagehide', stopRedBall);
-new ResizeObserver(drawRedBall).observe(ui.videoStage);
-ui.videoFeed.addEventListener('load', drawRedBall);
 
 function resetSticks() {
   stick.forward = 1000; stick.turn = 1000; stick.yaw = 1000; stick.pitch = 31;
@@ -377,7 +303,7 @@ ui.connectBtn.addEventListener('click', async () => {
   }
   try {
     ui.connectBtn.disabled = true;
-    await post('/api/connect', { mode: 'official', ip, credentials });
+    await post('/api/connect', { mode: 'official', ip, credentials, stereo: $('connectStereo').checked });
     $('deviceSettings').close();
     toast('Beni 已连接，可开启预览');
     ui.disconnectBtn.disabled = false;
@@ -400,6 +326,22 @@ ui.disconnectBtn.addEventListener('click', async () => {
 // ---------------------------------------------------------------------------
 // 预览与截图
 // ---------------------------------------------------------------------------
+
+const previewQuality = $('previewQuality');
+let qualityPending = false;
+previewQuality.addEventListener('change', async () => {
+  qualityPending = true;
+  previewQuality.disabled = true;
+  try {
+    await post('/api/preview/quality', { quality: previewQuality.value });
+  } catch (error) {
+    previewQuality.value = state.preview_quality || 'clear';
+    toast(error.message, true);
+  } finally {
+    qualityPending = false;
+    previewQuality.disabled = !state.preview_quality;
+  }
+});
 
 ui.previewBtn.addEventListener('click', async () => {
   if (!state.connected) { toast('请先建立连接', true); return; }
@@ -519,7 +461,6 @@ function applyState(next) {
   const wasPreview = Boolean(state.preview && state.connected && state.mode === 'official');
   state = next.mode === 'official' ? next : { ...next, connected: false, preview: false };
   next = state;
-  drawRedBall();
   const connected = Boolean(next.connected);
   $('cameraLink').textContent = connected ? '已连接' : next.phase === 'connecting' ? '连接中…' : '未连接';
   ui.linkChip.classList.toggle('online', connected);
@@ -559,12 +500,16 @@ function applyState(next) {
   $('openConnection').hidden = connected;
   $('openPreview').hidden = !connected || preview;
   $('previewHint').textContent = connected ? '开启图传，看看它在做什么。' : '连接 Beni，看看家里的小伙伴。';
-  ui.videoBadge.textContent = preview ? '预览中' : '预览关闭';
+  previewQuality.disabled = qualityPending || !connected || !next.preview_quality;
+  if (!qualityPending) previewQuality.value = next.preview_quality || 'clear';
+  ui.videoBadge.textContent = preview
+    ? (next.preview_width && next.preview_height ? `${next.preview_width}×${next.preview_height}` : '预览中')
+    : '预览关闭';
   ui.videoBadge.className = `chip ${preview ? 'chip-on' : 'chip-off'}`;
   ui.previewBtn.textContent = preview ? '关闭预览' : '开启预览';
   const capture = next.slam_capture;
   ui.slamCaptureBtn.textContent = capture?.active ? '停止录制' : capture?.finalizing ? '正在保存' : '录制 SLAM';
-  ui.slamCaptureBtn.disabled = Boolean(capture?.finalizing ||
+  ui.slamCaptureBtn.disabled = Boolean((capture?.active && capture.stereo) || capture?.finalizing ||
     (!capture?.active && (!next.connected || !preview || next.mode !== 'official')));
   ui.slamCaptureStatus.hidden = !capture;
   ui.slamCaptureStatus.textContent = !capture ? '' : capture.error ||

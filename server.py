@@ -8,9 +8,11 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import queue
 import socket
+import subprocess
 import threading
 import time
 import traceback
@@ -20,12 +22,22 @@ from typing import Any, Dict
 from urllib.parse import urlsplit
 
 from core import adapters, protocol
-from core.red_ball import RedBallTracker
 from core import speaker
+from core import local_speech
+from core.stereo import point_match
 from core.voice_bridge import ControlBusy, VoiceControl, start_voice_server
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(ROOT, "static")
+GESTURE_ASSETS = {
+    "/vendor/gesture/vision_bundle.mjs": "application/javascript",
+    "/vendor/gesture/gesture_recognizer.task": "application/octet-stream",
+    **{
+        f"/vendor/gesture/wasm/vision_wasm{suffix}_internal.{extension}": mime
+        for suffix in ("", "_nosimd")
+        for extension, mime in (("js", "application/javascript"), ("wasm", "application/wasm"))
+    },
+}
 HOST = "127.0.0.1"
 PORT = 8765
 
@@ -72,8 +84,6 @@ class Runtime:
         if not state.get("connected") or time.monotonic() - getattr(self.adapter, "power_status_at", 0) > 5:
             state.pop("power", None)
         state["mode"] = "simulation" if isinstance(self.adapter, adapters.MockAdapter) else "official"
-        if hasattr(self, "visual"):
-            state["red_ball"] = self.visual.status()
         capture = getattr(self.adapter, "slam_capture", None)
         state["slam_capture"] = capture.status() if capture else None
         return state
@@ -87,21 +97,7 @@ class Runtime:
 RUNTIME = Runtime()
 VOICE = VoiceControl(RUNTIME, allow_motion=os.environ.get("BENI_VOICE_ALLOW_MOTION") == "1",
                      pitch_v2=os.environ.get("BENI_VOICE_PITCH_V2") == "1")
-RUNTIME.visual = VOICE.visual = RedBallTracker(VOICE)
 SPEAKER_LOCK = threading.Lock()
-
-
-def visual_loop() -> None:
-    while True:
-        started = time.monotonic()
-        try:
-            RUNTIME.visual.tick()
-        except Exception as exc:
-            with VOICE.lock:
-                RUNTIME.visual.cancel("视觉处理异常")
-            RUNTIME.adapter.log("error", str(exc), "VISION")
-            time.sleep(0.25)
-        time.sleep(max(0.001, 0.02 - (time.monotonic() - started)))
 
 
 def pump() -> None:
@@ -182,8 +178,40 @@ class Handler(BaseHTTPRequestHandler):
             self._static("app.js", "application/javascript; charset=utf-8")
         elif path == "/interaction.js":
             self._static("interaction.js", "application/javascript; charset=utf-8")
+        elif path in GESTURE_ASSETS:
+            self._static(path[1:], GESTURE_ASSETS[path])
         elif path == "/talk-capture.js":
             self._static("talk-capture.js", "application/javascript; charset=utf-8")
+        elif path == "/stereo.js":
+            self._static("stereo.js", "application/javascript; charset=utf-8")
+        elif path == "/pose.js":
+            self._static("pose.js", "application/javascript; charset=utf-8")
+        elif path == "/api/pose":
+            adapter = RUNTIME.adapter
+            pose = getattr(adapter, "latest_pose", None)
+            state = adapter.get_state()
+            connected = not isinstance(adapter, adapters.MockAdapter) and bool(state.get("connected"))
+            fresh = connected and pose and time.monotonic() - pose[0] < 0.75
+            batch = pose[1] if fresh else None
+            if batch:
+                latest = {"batch_seq": batch["batch_seq"]}
+                for group, angles, online in (("joints", "position", "online_mask"), ("body_imu", "euler", "online")):
+                    latest[group] = []
+                    if batch[group]:
+                        sample = batch[group][-1]
+                        latest[group].append({
+                            online: sample[online],
+                            "angles": [value if math.isfinite(value) else None for value in sample[angles]],
+                        })
+                batch = latest
+            self._json({"connected": connected, "session": state.get("session_id"), "pose": batch})
+        elif path == "/api/stereo/frame":
+            frames = tuple(getattr(RUNTIME.adapter, "stereo_frames", ()))
+            if frames and time.monotonic() - frames[-1][1] < 1:
+                sequence, _, _, jpeg = frames[-1]
+                self._send(200, jpeg, "image/jpeg", {"X-Beni-Frame": str(sequence)})
+            else:
+                self._send(204, b"", "image/jpeg")
         elif path == "/api/speaker/live":
             self._live_speaker()
         elif path == "/api/state":
@@ -268,8 +296,6 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 self.wfile.write(chunk)
                 self.wfile.flush()
-                if not RUNTIME.state().get("preview") and not isinstance(RUNTIME.adapter, adapters.MockAdapter):
-                    time.sleep(0.5)
         except (BrokenPipeError, ConnectionResetError, OSError, GeneratorExit):
             pass
 
@@ -279,6 +305,9 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path == "/api/speaker/recording":
             self._speak_recording()
+            return
+        if path == "/api/voice/recognize":
+            self._recognize_voice()
             return
         if path == "/api/browser-voice" and self.headers.get_content_type() != "application/json":
             self._error("语音指令必须使用 application/json", 415)
@@ -343,39 +372,35 @@ class Handler(BaseHTTPRequestHandler):
                     self._error(str(exc), 409)
                     return
                 self._json({"ok": True, **result})
-            elif path == "/api/red-ball":
-                if self.headers.get_content_type() != "application/json":
-                    self._error("追踪请求必须使用 application/json", 415)
-                    return
-                source = body.get("source")
-                action = body.get("action")
-                if not isinstance(source, str) or not 1 <= len(source) <= 64:
-                    self._error("网页控制来源无效")
-                    return
-                try:
-                    if action == "renew":
-                        self._json({"ok": True, "active": RUNTIME.visual.renew(source)})
-                    elif action in ("start", "stop"):
-                        RUNTIME.visual.set_enabled(source, action == "start")
-                        self._json({"ok": True})
-                    else:
-                        self._error("无效的追踪操作")
-                except ValueError as exc:
-                    self._error(str(exc), 409)
             elif path == "/api/mission":
                 with VOICE.command():
                     self._mission(body)
-            elif path == "/api/preview":
-                enabled = bool(body.get("enabled"))
-                if not enabled:
-                    with VOICE.lock:
-                        RUNTIME.visual.cancel("预览已关闭")
-                session_hex = RUNTIME.state().get("session_id", "")
-                session = bytes.fromhex(session_hex) if session_hex else bytes(16)
-                wire = protocol.encode_preview_request(1, 1 if enabled else 0, session, RUNTIME.next_seq())
-                RUNTIME.adapter.set_preview(enabled)
-                RUNTIME.adapter.log("debug", f"预览请求：{wire.hex()}", "SDK")
+            elif path in ("/api/preview", "/api/stereo/preview"):
+                enabled = body.get("enabled")
+                stereo = path == "/api/stereo/preview"
+                adapter = RUNTIME.adapter
+                if type(enabled) is not bool or isinstance(adapter, adapters.MockAdapter) or not adapter.get_state().get("connected"):
+                    self._error("请先连接 Beni 真机", 409)
+                    return
+                try:
+                    adapter.set_preview(enabled, stereo=stereo)
+                except ValueError as exc:
+                    self._error(str(exc), 409)
+                    return
                 self._json({"ok": True, "enabled": enabled})
+            elif path == "/api/preview/quality":
+                adapter = RUNTIME.adapter
+                if not adapter.get_state().get("connected") or not hasattr(adapter, "set_preview_quality"):
+                    self._error("请先连接 Beni 真机", 409)
+                    return
+                try:
+                    adapter.set_preview_quality(body.get("quality"))
+                except ValueError as exc:
+                    self._error(str(exc))
+                    return
+                self._json({"ok": True})
+            elif path == "/api/stereo/measure":
+                self._stereo_measure(body)
             elif path == "/api/slam/capture":
                 enabled = body.get("enabled") if isinstance(body, dict) else None
                 adapter = RUNTIME.adapter
@@ -383,7 +408,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._error("录制需要真机连接及有效的录制开关")
                     return
                 try:
-                    capture = adapter._run(adapter.set_slam_capture(enabled, Path(ROOT) / "slam-recordings"))
+                    capture = adapter._run(adapter.set_slam_capture(
+                        enabled, Path(ROOT) / "slam-recordings", stereo=body.get("stereo") is True))
                 except ValueError as exc:
                     self._error(str(exc))
                     return
@@ -408,6 +434,27 @@ class Handler(BaseHTTPRequestHandler):
             RUNTIME.adapter.log("error", str(exc), "SYS")
             print("[REQUEST ERROR] " + RUNTIME.last_error_trace, flush=True)
             self._error(str(exc), 500)
+
+    def _stereo_measure(self, body: Dict[str, Any]) -> None:
+        x, y, sequence = (body.get(name) for name in ("x", "y", "frame"))
+        if any(type(value) is not int for value in (x, y, sequence)):
+            self._error("无效的测距坐标或帧号")
+            return
+        adapter = RUNTIME.adapter
+        frames = tuple(getattr(adapter, "stereo_frames", ()))
+        frame = next((item for item in reversed(frames) if item[0] == sequence), None)
+        if not frame or time.monotonic() - frame[1] > 2:
+            self._error("画面已刷新，请再点一次", 409)
+            return
+        try:
+            match = point_match(frame[2], x, y)
+        except ValueError as exc:
+            self._error(str(exc), 409)
+            return
+        except ImportError:
+            self._error("请安装 requirements.txt 中的 OpenCV 依赖", 503)
+            return
+        self._json({"ok": True, **match})
 
     def _speak(self, body: Dict[str, Any]) -> None:
         message = body.get("text")
@@ -460,6 +507,36 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
+    def _recognize_voice(self) -> None:
+        if self.headers.get_content_type() not in ("audio/webm", "audio/ogg", "audio/mp4"):
+            self._error("不支持的录音格式", 415)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if not 1 <= length <= 512 * 1024:
+            self._error("录音为空或太大", 413)
+            return
+        self.connection.settimeout(5)
+        try:
+            recording = self.rfile.read(length)
+            if len(recording) != length:
+                self._error("录音上传不完整")
+                return
+            transcript = local_speech.transcribe(recording)
+        except subprocess.CalledProcessError as exc:
+            stage = "离线中文识别" if exc.cmd[0] == "powershell.exe" else "录音解码"
+            self._error(f"{stage}失败，请检查本机中文语音组件和 FFmpeg", 503)
+            return
+        except FileNotFoundError:
+            self._error("本机缺少 PowerShell 或 FFmpeg", 503)
+            return
+        except (TimeoutError, subprocess.TimeoutExpired):
+            self._error("离线识别超时", 504)
+            return
+        self._json({"ok": True, "transcript": transcript})
+
     def _speak_recording(self) -> None:
         if self.headers.get_content_type() not in ("audio/webm", "audio/ogg", "audio/mp4"):
             self._error("录音格式不受支持", 415)
@@ -499,10 +576,28 @@ class Handler(BaseHTTPRequestHandler):
             if adapter is not RUNTIME.adapter or not adapter.get_state().get("connected"):
                 self._error("Beni 会话已断开", 409)
                 return
-            adapter._run(speaker.play(adapter, packets), timeout=30)
-            self._json({"ok": True})
+            message = adapter._run(speaker.play(adapter, packets), timeout=35)
+            self._json({"ok": True, "message": message})
         except FileNotFoundError:
             self._error("请安装 FFmpeg 并加入 PATH", 503)
+        except subprocess.TimeoutExpired as exc:
+            program = Path(exc.cmd[0]).stem
+            message = "Windows 语音合成超时" if program.lower() == "powershell" else "FFmpeg 音频转码超时"
+            adapter.log("warn", message, "AUDIO")
+            self._error(message, 504)
+        except subprocess.CalledProcessError as exc:
+            program = Path(exc.cmd[0]).stem
+            message = "Windows 语音合成失败" if program.lower() == "powershell" else "FFmpeg 音频转码失败"
+            adapter.log("warn", f"{message}，退出码 {exc.returncode}", "AUDIO")
+            self._error(message, 503)
+        except speaker.AudioTimeout as exc:
+            adapter.log("warn", str(exc), "AUDIO")
+            self._error(str(exc), 504)
+        except ConnectionError as exc:
+            self._error(str(exc), 503)
+        except TimeoutError:
+            adapter.log("warn", "Beni 音频发送等待超时", "AUDIO")
+            self._error("Beni 音频发送等待超时", 504)
         except ValueError as exc:
             self._error(str(exc), 409)
         except Exception as exc:
@@ -582,6 +677,7 @@ class Handler(BaseHTTPRequestHandler):
                 "ip": ip,
                 "sn": credentials.get("sn", ""),
                 "credentials": credentials,
+                "stereo": body.get("stereo") is True,
             })
         except Exception as exc:
             RUNTIME.last_error = f"{type(exc).__name__}: {exc}"
@@ -665,7 +761,6 @@ def main() -> None:
             )
             print("小智语音桥已启用，运动权限：" + ("开启" if VOICE.allow_motion else "关闭"))
         threading.Thread(target=pump, daemon=True).start()
-        threading.Thread(target=visual_loop, name="beni-red-ball", daemon=True).start()
         print(f"Beni 控制中台已启动：http://{HOST}:{PORT}")
         print("按 Ctrl+C 停止")
         server.serve_forever()

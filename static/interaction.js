@@ -8,9 +8,9 @@ const speakerSend = el('speakerSend');
 const commandButton = el('voiceCommand');
 const talkButton = el('petTalk');
 const micStatus = el('micStatus');
-const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
 let micMode = '';
-let recognition;
+let recorder;
+let recordTimer;
 let micStream;
 let talkSocket;
 let talkContext;
@@ -52,7 +52,7 @@ function updateControls() {
   speakerSend.disabled = speaking || Boolean(micMode) || !connected();
   commandButton.disabled = !connected() || speaking || Boolean(micMode && micMode !== 'command');
   talkButton.disabled = !connected() || speaking || Boolean(micMode && micMode !== 'talking' && micMode !== 'opening');
-  commandButton.textContent = micMode === 'command' ? '取消识别' : '语音指令';
+  commandButton.textContent = micMode === 'command' ? '说完了' : '语音指令';
   talkButton.textContent = ['talking', 'opening'].includes(micMode) ? '结束对讲' : '对宠物说话';
 }
 
@@ -75,8 +75,8 @@ speakerForm.addEventListener('submit', async (event) => {
   updateControls();
   el('speakerStatus').textContent = '正在合成并发送给 Beni…';
   try {
-    await post('/api/speaker', { text: el('speakerText').value });
-    el('speakerStatus').textContent = '音频已发送，请以 Beni 实际出声为准';
+    const response = await post('/api/speaker', { text: el('speakerText').value });
+    el('speakerStatus').textContent = response.message || '音频已发送，请以 Beni 实际出声为准';
   } catch (error) {
     el('speakerStatus').textContent = error.message;
   } finally {
@@ -87,8 +87,9 @@ speakerForm.addEventListener('submit', async (event) => {
 
 function cancelMic() {
   ++micGeneration;
-  recognition?.abort();
-  recognition = null;
+  clearTimeout(recordTimer);
+  if (recorder?.state === 'recording') recorder.stop();
+  recorder = null;
   if (talkCapture) {
     talkCapture.port.onmessage = null;
     talkCapture.disconnect();
@@ -118,48 +119,69 @@ function parseVoiceCommand(transcript) {
   return { action: 'move', direction, duration_ms: Math.round(seconds * 1000) };
 }
 
-commandButton.onclick = () => {
-  if (micMode === 'command') { cancelMic(); micStatus.textContent = '已取消识别'; return; }
-  if (micMode || speaking || !connected()) return;
-  if (!SpeechRecognition) {
-    micStatus.textContent = '当前浏览器不支持语音识别，请用 Chrome 或 Edge';
+commandButton.onclick = async () => {
+  if (micMode === 'command') {
+    if (recorder?.state === 'recording') recorder.stop();
+    else cancelMic();
     return;
   }
-  const listener = new SpeechRecognition();
-  recognition = listener;
+  if (micMode || speaking || !connected()) return;
+  const generation = ++micGeneration;
   micMode = 'command';
-  listener.lang = 'zh-CN';
-  listener.continuous = false;
-  listener.interimResults = false;
-  let submitted = false;
-  micStatus.textContent = '请说「前进一秒」「左转半秒」或「停下」';
+  micStatus.textContent = '正在打开麦克风…';
   updateControls();
-  listener.onresult = async (event) => {
-    if (recognition !== listener || submitted || !connected() || document.hidden) return;
-    const transcript = event.results[event.resultIndex][0].transcript;
-    const command = parseVoiceCommand(transcript);
-    if (!command) { micStatus.textContent = `听到「${transcript}」，未匹配指令或时长超出 0.1～3 秒`; return; }
-    submitted = true;
-    const generation = micGeneration;
-    micMode = 'sending';
-    updateControls();
-    micStatus.textContent = `听到「${transcript}」，正在提交`;
-    try {
-      const result = await post('/api/browser-voice', command);
-      if (generation === micGeneration) micStatus.textContent = result.meaning || '指令已提交';
-    } catch (error) {
-      if (generation === micGeneration) micStatus.textContent = error.message;
-    } finally {
-      if (generation === micGeneration) cancelMic();
+  try {
+    const source = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (generation !== micGeneration) {
+      source.getTracks().forEach((track) => track.stop());
+      return;
     }
-  };
-  listener.onerror = (event) => {
-    if (recognition === listener) micStatus.textContent = event.error === 'not-allowed'
-      ? '请允许浏览器使用麦克风' : `语音识别失败（${event.error}）`;
-  };
-  listener.onend = () => { if (recognition === listener && !submitted) cancelMic(); };
-  try { listener.start(); }
-  catch (error) { cancelMic(); micStatus.textContent = error.message; }
+    micStream = source;
+    const chunks = [];
+    const capture = new MediaRecorder(source);
+    recorder = capture;
+    capture.ondataavailable = ({ data }) => { if (data.size) chunks.push(data); };
+    capture.onerror = () => {
+      if (generation !== micGeneration) return;
+      cancelMic();
+      micStatus.textContent = '麦克风录音失败';
+    };
+    capture.onstop = async () => {
+      if (generation !== micGeneration) return;
+      clearTimeout(recordTimer);
+      source.getTracks().forEach((track) => track.stop());
+      micMode = 'sending';
+      micStatus.textContent = '正在本机识别…';
+      updateControls();
+      try {
+        const audio = new Blob(chunks, { type: capture.mimeType });
+        const response = await fetch('/api/voice/recognize', { method: 'POST', body: audio,
+          signal: AbortSignal.timeout(23000) });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || '识别失败');
+        if (generation !== micGeneration || !connected() || document.hidden) return;
+        const command = parseVoiceCommand(data.transcript);
+        if (!command) {
+          micStatus.textContent = data.transcript ? '未匹配指令：' + data.transcript : '没听清，请再说一次';
+          return;
+        }
+        const result = await post('/api/browser-voice', command);
+        if (generation === micGeneration) micStatus.textContent = data.transcript + ' · ' + (result.meaning || '已提交');
+      } catch (error) {
+        if (generation === micGeneration) micStatus.textContent = error.message;
+      } finally {
+        if (generation === micGeneration) cancelMic();
+      }
+    };
+    capture.start();
+    micStatus.textContent = '请说「前进一秒」或「起身」，说完再点一下';
+    updateControls();
+    recordTimer = setTimeout(() => { if (capture.state === 'recording') capture.stop(); }, 3500);
+  } catch (error) {
+    if (generation !== micGeneration) return;
+    cancelMic();
+    micStatus.textContent = error.name === 'NotAllowedError' ? '请允许浏览器使用麦克风' : error.message;
+  }
 };
 
 talkButton.onclick = async () => {
@@ -252,18 +274,20 @@ async function detect(source) {
   if (camera.readyState >= 2 && camera.currentTime !== lastVideoTime && !document.hidden) {
     const now = performance.now();
     lastVideoTime = camera.currentTime;
-    if (now - lastObservation > 350) {
+    if (now - lastObservation > 700) {
       gesture = '';
       fired = false;
     }
     lastObservation = now;
     const result = recognizer.recognizeForVideo(camera, now).gestures[0]?.[0];
-    const next = result?.score >= 0.75 && actions[result.categoryName] ? result.categoryName : '';
+    const next = result?.score >= 0.65 && actions[result.categoryName] ? result.categoryName : '';
     if (next !== gesture) {
       gesture = next;
       heldSince = now;
       fired = false;
-      gestureStatus.textContent = next ? actions[next][0] : '等待手势';
+      gestureStatus.textContent = next
+        ? actions[next][0] + (arm.checked ? ' · 保持约 0.8 秒' : ' · 勾选「控制 Beni」后发送')
+        : '等待手势';
     }
     if (next && !fired && !processing && now - heldSince >= 800 && arm.checked && connected()) {
       fired = true;
@@ -289,6 +313,8 @@ function showCameraError(error) {
 arm.onchange = () => {
   heldSince = performance.now();
   fired = false;
+  gesture = '';
+  gestureStatus.textContent = arm.checked ? '已允许发送动作，请保持手势约 0.8 秒' : '仅识别手势';
 };
 toggle.onclick = async () => {
   if (starting) return;
@@ -302,10 +328,10 @@ toggle.onclick = async () => {
   gestureStatus.textContent = '正在加载手势模型…';
   try {
     if (!recognizer) {
-      const base = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21';
+      const base = '/vendor/gesture';
       const { FilesetResolver, GestureRecognizer } = await import(`${base}/vision_bundle.mjs`);
       recognizer = await GestureRecognizer.createFromOptions(await FilesetResolver.forVisionTasks(`${base}/wasm`), {
-        baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task' },
+        baseOptions: { modelAssetPath: `${base}/gesture_recognizer.task` },
         runningMode: 'VIDEO',
         numHands: 1,
       });
@@ -313,6 +339,7 @@ toggle.onclick = async () => {
     stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 }, audio: false });
     camera.srcObject = stream;
     camera.hidden = false;
+    await camera.play();
     toggle.textContent = '关闭识别';
     gestureStatus.textContent = '等待手势';
     updateControls();
@@ -326,7 +353,7 @@ toggle.onclick = async () => {
 };
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
-    if (micMode && micMode !== 'sending') {
+    if (micMode) {
       cancelMic();
       micStatus.textContent = '页面已切到后台，麦克风已关闭';
     }

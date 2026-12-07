@@ -10,6 +10,10 @@ from . import protocol
 PCM_FRAME_BYTES = 960 * 2
 
 
+class AudioTimeout(TimeoutError):
+    pass
+
+
 class OpusEncoder:
     def __init__(self):
         import av
@@ -46,7 +50,11 @@ class Playback:
             return
         adapter = self.adapter
         wire = protocol.encode_envelope(protocol.field_varint(1, int(not enabled)), adapter._next_seq())
-        reply = await adapter._request("app/cmd/audio/op_req", "device/cmd/audio/op_rsp", wire)
+        try:
+            reply = await adapter._request("app/cmd/audio/op_req", "device/cmd/audio/op_rsp", wire)
+        except TimeoutError as exc:
+            action = "开启" if enabled else "关闭"
+            raise AudioTimeout(f"Beni 未在 5 秒内确认{action}通话") from exc
         _, fields = protocol.decode_envelope(reply)
         if fields.get(1, 0) != 0:
             raise ValueError(f"Beni 通话操作失败，返回码 {fields[1]}")
@@ -118,8 +126,19 @@ async def play(adapter, packets):
         for audio in packets:
             await playback.send(audio)
             await asyncio.sleep(0.02)
-    finally:
-        await playback.set_open(False)
+    except BaseException:
+        try:
+            await playback.set_open(False)
+        except Exception as exc:
+            adapter.log("warn", f"播报中断后关闭通话失败：{exc}", "AUDIO")
+        raise
+    else:
+        try:
+            await playback.set_open(False)
+        except AudioTimeout as exc:
+            adapter.log("warn", f"音频已发送。{exc}", "AUDIO")
+            return "音频已发送，Beni 未确认关闭通话"
+    return "音频已发送，请以 Beni 实际外放为准"
 
 
 def stream_microphone(ws, connection, reader, adapter, current_session):

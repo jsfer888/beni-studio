@@ -30,16 +30,14 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(reason=reason):
                 adapter = RealAdapter.__new__(RealAdapter)
                 adapter._closed = False
-                adapter.latest_image = object()
                 adapter.slam_capture = None
                 adapter.state = {"preview": True, "link": {"video": True}}
                 adapter.log = Mock()
                 await asyncio.wait_for(adapter._consume_video(track), timeout=1)
-                track.recv.assert_awaited_once()
+                track.recv.assert_awaited()
                 adapter.log.assert_called_once()
                 self.assertIn(reason, adapter.log.call_args.args[1])
                 self.assertFalse(adapter.state["preview"])
-                self.assertIsNone(adapter.latest_image)
 
     def test_empty_joystick_timeout_has_context_and_is_rate_limited(self):
         adapter = RealAdapter.__new__(RealAdapter)

@@ -105,6 +105,7 @@ class H265Depacketizer:
 class H265Decoder(Decoder):
     def __init__(self) -> None:
         self.codec = av.CodecContext.create("hevc", "r")
+        self.stereo_timestamps = {}
 
     def decode(self, encoded_frame: JitterFrame) -> list:
         # aiortc 在 jitter buffer 前逐 RTP 包 depayload，再按时间戳拼成帧。
@@ -115,7 +116,19 @@ class H265Decoder(Decoder):
         packet = av.Packet(annex_b)
         packet.pts = encoded_frame.timestamp
         packet.time_base = VIDEO_TIME_BASE
-        return list(self.codec.decode(packet))
+        from .stereo import stereo_sei
+
+        metadata = stereo_sei(annex_b)
+        if metadata:
+            if len(self.stereo_timestamps) >= 32:
+                del self.stereo_timestamps[next(iter(self.stereo_timestamps))]
+            self.stereo_timestamps[packet.pts] = metadata
+        frames = list(self.codec.decode(packet))
+        for frame in frames:
+            metadata = self.stereo_timestamps.pop(frame.pts, None)
+            if metadata:
+                frame.opaque = metadata
+        return frames
 
 
 _PATCHED = False
@@ -184,7 +197,7 @@ def preferred_h265_codecs():
     return [H265_CAPABILITY]
 
 
-def receive_only_offer(sdp: str) -> str:
+def receive_only_offer(sdp: str, video_tracks: int = 1) -> str:
     """移除 recvonly 视频中 aiortc 自动产生的本地发送源描述。"""
     lines = sdp.splitlines()
     video = False
@@ -200,8 +213,8 @@ def receive_only_offer(sdp: str) -> str:
         if video and line.startswith(("a=msid:", "a=ssrc:", "a=ssrc-group:", "a=rid:", "a=simulcast:")):
             continue
         output.append(line)
-    if directions != ["a=recvonly"]:
-        raise ValueError("SDK offer 必须只有一个 recvonly 视频段，禁止协商本地视频发送")
+    if directions != ["a=recvonly"] * video_tracks:
+        raise ValueError("SDK offer 的视频段数量或接收方向不符")
     return "\r\n".join(output) + "\r\n"
 
 

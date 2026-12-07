@@ -47,7 +47,6 @@ class VoiceControl:
         self._web_active_until = 0.0
         self._web_owner = None
         self._last_move = None
-        self.visual = None
 
     @property
     def active(self):
@@ -95,8 +94,6 @@ class VoiceControl:
                 self.interrupt.set()
                 try:
                     with self.lock:
-                        if self.visual:
-                            self.visual.cancel("控制已被接管")
                         self.stop()
                         self._web_active_until = 0.0
                         yield
@@ -108,8 +105,6 @@ class VoiceControl:
         try:
             if self.interrupt.is_set() or self.active or time.monotonic() < self._web_active_until:
                 raise ControlBusy("控制正由另一项动作或网页摇杆占用，请先结束当前输入")
-            if self.visual:
-                self.visual.cancel("控制已被接管")
             yield
         finally:
             self.lock.release()
@@ -134,10 +129,6 @@ class VoiceControl:
                 return None
             web = protocol.unpack_joystick(bits)
             movement = (web["forward"], web["turn"], web["gimbal_yaw"], web["pitch"]) != (1000, 1000, 1000, 31)
-            if self.visual and self.visual.owner is not None:
-                if follow_posture and not movement:
-                    return bits
-                self.visual.cancel("网页手动接管")
             if follow_posture:
                 adapter = self.runtime.adapter
                 state = adapter.get_state()
